@@ -9,6 +9,9 @@
 #
 # Internal actions, run in the background: open-later, finish.
 # Hook events pass JSON on stdin. See SPEC.md for the full behaviour.
+#
+# Runs on macOS and, through Git Bash, on Windows. On Windows the window,
+# idle and launch steps go through scripts/win.ps1.
 
 DEFAULT_DELAY=10
 MAX_DELAY=600
@@ -30,6 +33,12 @@ PAUSED="$DATA/paused"
 INPUT=""
 ANKI_PATH=""
 ANKI_ID=""
+OS=""                  # mac, windows or other, set before the action runs
+WIN_HOST=claude-window # the host on Windows: any window that runs Claude Code
+case $SELF in
+    */*) WIN_HELPER="${SELF%/*}/win.ps1" ;;
+    *) WIN_HELPER=win.ps1 ;;
+esac
 
 # ---------------------------------------------------------------- settings
 
@@ -75,12 +84,63 @@ trim_log() {
     fi
 }
 
-is_mac() {
-    [ "$(uname -s 2>/dev/null)" = Darwin ]
+# mac, windows (Git Bash, MSYS or Cygwin) or other. WSL reports Linux: other.
+platform() {
+    name=$(uname -s 2>/dev/null)
+    case $name in
+        Darwin) echo mac ;;
+        MINGW* | MSYS* | CYGWIN*) echo windows ;;
+        *) echo other ;;
+    esac
+}
+
+supported() {
+    [ "$OS" = mac ] || [ "$OS" = windows ]
+}
+
+# Run the Windows helper. win prints its output without carriage returns,
+# win_ok only says whether the command succeeded.
+win() {
+    powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$WIN_HELPER" "$@" 2>/dev/null | tr -d '\r'
+}
+
+win_ok() {
+    powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$WIN_HELPER" "$@" >/dev/null 2>&1
+}
+
+# A Windows path such as C:\Users\me as a Git Bash path.
+win_path() {
+    [ -n "$1" ] || return 0
+    cygpath -u "$1" 2>/dev/null || printf '%s\n' "$1"
 }
 
 valid_bundle() {
     printf '%s' "$1" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$'
+}
+
+valid_window() {
+    printf '%s' "$1" | grep -Eq '^[0-9]{1,20}$'
+}
+
+# Anki installs per user under %LOCALAPPDATA%\Programs\Anki, older releases
+# under Program Files. Only an unusual install costs a helper call, which
+# also reads the uninstall entries in the registry.
+find_anki_windows() {
+    ANKI_ID=anki
+    if [ -n "${ANKI_BREAK_APP_DIR:-}" ]; then
+        set -- "$ANKI_BREAK_APP_DIR"
+    else
+        local_dir=$(win_path "${LOCALAPPDATA:-}")
+        set -- "${local_dir:+$local_dir/Programs}" "$(win_path "${ProgramFiles:-${PROGRAMFILES:-}}")"
+    fi
+    for dir in "$@"; do
+        if [ -n "$dir" ] && [ -f "$dir/Anki/anki.exe" ]; then
+            ANKI_PATH="$dir/Anki/anki.exe"
+            return 0
+        fi
+    done
+    ANKI_PATH=$(win find-anki | head -n 1)
+    [ -n "$ANKI_PATH" ]
 }
 
 # Anki's bundle id changed: net.ankiweb.dtop up to 25.06, net.ankiweb.launcher
@@ -88,6 +148,10 @@ valid_bundle() {
 find_anki() {
     ANKI_PATH=""
     ANKI_ID=""
+    if [ "$OS" = windows ]; then
+        find_anki_windows
+        return
+    fi
     # ANKI_BREAK_APP_DIR replaces the standard folders. It exists for the tests.
     if [ -n "${ANKI_BREAK_APP_DIR:-}" ]; then
         set -- "$ANKI_BREAK_APP_DIR"
@@ -114,7 +178,13 @@ find_anki() {
 # The app Claude Code runs in. macOS passes __CFBundleIdentifier to the shells
 # of Terminal, iTerm, VS Code and other apps. Cron jobs, launchd jobs and SSH
 # sessions do not have it, so scripted runs never open Anki.
+# Windows has no such variable. There the host is any window whose process
+# runs Claude Code, which win.ps1 checks when Anki is about to open.
 host_app() {
+    if [ "$OS" = windows ]; then
+        echo "$WIN_HOST"
+        return 0
+    fi
     host=${__CFBundleIdentifier:-}
     if valid_bundle "$host" && [ "$host" != "$ANKI_ID" ]; then
         printf '%s\n' "$host"
@@ -132,17 +202,45 @@ app_running() {
 }
 
 anki_running() {
+    if [ "$OS" = windows ]; then
+        [ -n "$(win anki-window)" ]
+        return
+    fi
     app_running "$ANKI_ID"
 }
 
 anki_pid() {
+    if [ "$OS" = windows ]; then
+        # anki-window prints the window handle and the pid of its process.
+        win anki-window | awk 'NR == 1 { print $2 }'
+        return 0
+    fi
     asn=$(app_asn "$ANKI_ID")
     [ -n "$asn" ] || return 0
     lsappinfo info -only pid "$asn" 2>/dev/null |
         sed -n 's/.*"pid"[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n 1
 }
 
+# On Windows: the Anki id, "claude-window <handle>" for a window that runs
+# Claude Code, or the name of any other program.
+front_app_windows() {
+    line=$(win front | head -n 1)
+    kind=${line%% *}
+    rest=${line#* }
+    if [ "$kind" = anki ]; then
+        echo "$ANKI_ID"
+    elif [ "$kind" = claude ] && valid_window "$rest"; then
+        echo "$WIN_HOST $rest"
+    elif [ "$kind" = other ]; then
+        echo "$rest"
+    fi
+}
+
 front_app() {
+    if [ "$OS" = windows ]; then
+        front_app_windows
+        return 0
+    fi
     asn=$(lsappinfo front 2>/dev/null | grep -v NULL)
     [ -n "$asn" ] || return 0
     lsappinfo info -only bundleid "$asn" 2>/dev/null |
@@ -150,13 +248,34 @@ front_app() {
         head -n 1
 }
 
+# True when the front app is where this Claude Code runs.
+is_host() {
+    if [ "$OS" = windows ]; then
+        case $1 in
+            "$2 "*) return 0 ;;
+        esac
+        return 1
+    fi
+    [ "$1" = "$2" ]
+}
+
 idle_ms() {
+    if [ "$OS" = windows ]; then
+        value=$(win idle-ms)
+        printf '%s\n' "${value:-999999}"
+        return 0
+    fi
     # Time since the last keyboard or mouse input, in nanoseconds. No permission needed.
     value=$(ioreg -c IOHIDSystem 2>/dev/null | awk '/HIDIdleTime/ { printf "%d\n", $NF / 1000000; exit }')
     printf '%s\n' "${value:-999999}"
 }
 
 wait_until_idle() {
+    if [ "$OS" = windows ]; then
+        # One PowerShell start per second would be too slow, so the helper waits.
+        win_ok wait-idle "$IDLE_MS" "$IDLE_WAIT"
+        return
+    fi
     waited=0
     while [ "$(idle_ms)" -lt "$IDLE_MS" ]; do
         if [ "$waited" -ge "$IDLE_WAIT" ]; then
@@ -339,12 +458,43 @@ in_background() {
         sh "$SELF" "$@" </dev/null >/dev/null 2>&1
     elif [ "${ANKI_BREAK_SYNC:-}" = skip ]; then
         :
-    else
+    elif command -v nohup >/dev/null 2>&1; then
         nohup sh "$SELF" "$@" </dev/null >/dev/null 2>&1 &
+    else
+        sh "$SELF" "$@" </dev/null >/dev/null 2>&1 &
+    fi
+}
+
+# Start Anki without bringing it forward, so a slow start never takes the
+# keyboard. On Windows the focus-steal guard keeps a window started from the
+# background behind the window in front.
+launch_anki() {
+    if [ "$OS" = windows ]; then
+        win_ok launch "$ANKI_PATH"
+    else
+        open -g -b "$ANKI_ID" 2>/dev/null
+    fi
+}
+
+show_anki() {
+    if [ "$OS" = windows ]; then
+        win_ok focus-anki
+    else
+        open -b "$ANKI_ID" 2>/dev/null
     fi
 }
 
 quit_anki() {
+    if [ "$OS" = windows ]; then
+        # The helper closes the main window, so Anki saves and syncs as
+        # usual. No permission is needed.
+        if win_ok quit "$(cat "$DATA/launched" 2>/dev/null)"; then
+            log "quit anki"
+        else
+            log "quit refused (anki did not close its window)"
+        fi
+        return 0
+    fi
     # The standard quit event lets Anki save and sync as usual. Ignoring the
     # reply keeps a dialog in Anki from blocking us. The first time, macOS asks
     # whether the terminal app may control Anki (Automation).
@@ -360,6 +510,13 @@ quit_anki() {
 
 bring_back() {
     host=$1
+    if [ "$OS" = windows ]; then
+        # The helper checks that the window still exists.
+        if valid_window "$host" && win_ok focus "$host"; then
+            log "back to window $host"
+        fi
+        return 0
+    fi
     if valid_bundle "$host" && [ "$host" != "$ANKI_ID" ] && app_running "$host"; then
         open -b "$host" 2>/dev/null && log "back to $host"
     fi
@@ -371,7 +528,7 @@ do_start() {
     read_input
     sid=$(json_field session_id)
     sid=${sid:-default}
-    if [ -z "$DATA" ] || disabled || ! is_mac || ! find_anki; then
+    if [ -z "$DATA" ] || disabled || ! supported || ! find_anki; then
         return 0
     fi
     host=$(host_app)
@@ -423,10 +580,16 @@ do_open_later() {
         unlock
         return 0
     fi
-    if [ "$front" != "$host" ]; then
+    if ! is_host "$front" "$host"; then
         log "user is in ${front:-another app}, not interrupting"
         unlock
         return 0
+    fi
+    window=""
+    if [ "$OS" = windows ]; then
+        # The window to bring back when Claude is done. stop reads it.
+        window=${front#"$WIN_HOST "}
+        printf '%s\n%s\n' "$token" "$window" >"$SESSIONS/$sid"
     fi
     forget_dead_launch
     launching=no
@@ -439,8 +602,7 @@ do_open_later() {
 
     typing=no
     if [ "$launching" = yes ]; then
-        # Launch without activating, so a slow start never takes the keyboard.
-        if ! open -g -b "$ANKI_ID" 2>/dev/null; then
+        if ! launch_anki; then
             log "could not open anki"
             rm -f "$DATA/starting" "$DATA/launched"
             return 0
@@ -462,17 +624,17 @@ do_open_later() {
     if ! still_working "$sid" "$token"; then
         unlock
         log "claude finished while anki was starting"
-        do_finish "$sid" "$token"
+        do_finish "$sid" "$token" "$window"
         return 0
     fi
     front=$(front_app)
-    if [ "$typing" = yes ] || [ "$front" != "$host" ]; then
+    if [ "$typing" = yes ] || ! is_host "$front" "$host"; then
         unlock
         log "user is busy, anki stays in the background"
         return 0
     fi
     unlock
-    open -b "$ANKI_ID" 2>/dev/null && log "opened anki for $sid"
+    show_anki && log "opened anki for $sid"
 }
 
 do_stop() {
@@ -485,13 +647,14 @@ do_stop() {
         rm -f "$PAUSED/$sid" 2>/dev/null
     fi
     token=$(sed -n 1p "$SESSIONS/$sid" 2>/dev/null)
+    window=$(sed -n 2p "$SESSIONS/$sid" 2>/dev/null)
     rm -f "$SESSIONS/$sid" 2>/dev/null
-    if [ -z "$token" ] || disabled || ! is_mac; then
+    if [ -z "$token" ] || disabled || ! supported; then
         # Not a turn Anki-Break started, or a second stop for the same one.
         return 0
     fi
     mkdir -p "$STOPS" 2>/dev/null && date +%s >"$STOPS/$sid"
-    in_background finish "$sid" "$token"
+    in_background finish "$sid" "$token" "$window"
 }
 
 do_finish() {
@@ -499,6 +662,10 @@ do_finish() {
     token=$2
     find_anki || return 0
     host=$(host_app)
+    if [ "$OS" = windows ]; then
+        # The window open-later saw Claude Code in.
+        host=${3:-}
+    fi
     if [ -f "$DATA/starting" ]; then
         # Anki is launching in the background. open-later finishes the job.
         return 0
@@ -593,20 +760,26 @@ do_doctor() {
         use_folder "$1"
     fi
     echo "Anki-Break doctor"
-    if is_mac; then
+    if [ "$OS" = mac ]; then
         echo "system: macOS (supported)"
+    elif [ "$OS" = windows ]; then
+        echo "system: Windows (experimental, $(uname -s 2>/dev/null))"
     else
         echo "system: $(uname -s 2>/dev/null) (not supported, Anki-Break does nothing here)"
     fi
-    if find_anki; then
+    if supported && find_anki; then
         echo "anki installed: $ANKI_PATH ($ANKI_ID)"
     else
         echo "anki installed: no"
     fi
-    if is_mac && [ -n "$ANKI_ID" ] && anki_running; then echo "anki running: yes"; else echo "anki running: no"; fi
-    host=$(host_app)
-    echo "host app: ${host:-none (Anki-Break only opens Anki for Claude Code started from a terminal or editor app)}"
-    if is_mac; then
+    if supported && [ -n "$ANKI_ID" ] && anki_running; then echo "anki running: yes"; else echo "anki running: no"; fi
+    if [ "$OS" = windows ]; then
+        echo "host app: any window that runs Claude Code"
+    else
+        host=$(host_app)
+        echo "host app: ${host:-none (Anki-Break only opens Anki for Claude Code started from a terminal or editor app)}"
+    fi
+    if supported; then
         echo "front app: $(front_app)"
         echo "idle ms: $(idle_ms)"
     fi
@@ -631,22 +804,28 @@ do_doctor() {
         fi
     fi
     echo "working sessions: $(working_count)"
-    if [ -f "$DATA/launched" ] && is_mac && [ -n "$ANKI_ID" ] && anki_running; then
+    if [ -f "$DATA/launched" ] && supported && [ -n "$ANKI_ID" ] && anki_running; then
         echo "anki opened by anki-break: yes"
     else
         echo "anki opened by anki-break: no"
     fi
     echo "last log lines:"
     if [ -f "$DATA/log" ]; then tail -n 10 "$DATA/log"; else echo "(none yet)"; fi
-    echo "with when_done=quit, quitting Anki needs macOS Automation permission for your terminal app:"
-    echo "System Settings, Privacy and Security, Automation."
+    if [ "$OS" = windows ]; then
+        echo "with when_done=quit, Anki-Break closes the Anki window it opened. This needs no permission on Windows."
+    else
+        echo "with when_done=quit, quitting Anki needs macOS Automation permission for your terminal app:"
+        echo "System Settings, Privacy and Security, Automation."
+    fi
 }
+
+OS=$(platform)
 
 case "${1:-}" in
     start) do_start ;;
     stop) do_stop ;;
     open-later) do_open_later "${2:-default}" "${3:-}" ;;
-    finish) do_finish "${2:-default}" "${3:-}" ;;
+    finish) do_finish "${2:-default}" "${3:-}" "${4:-}" ;;
     pause) do_pause "${2:-}" "${3:-}" "${4:-}" ;;
     resume) do_resume "${2:-}" "${3:-}" ;;
     doctor) do_doctor "${2:-}" "${3:-}" ;;

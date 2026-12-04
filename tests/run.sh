@@ -5,8 +5,9 @@
 #   TEST_SHELL=dash dash tests/run.sh
 #   TEST_SHELL="bash --posix" bash --posix tests/run.sh
 #
-# Every macOS command the script uses is replaced by a stub that records its
-# calls in $STUB/calls, so the tests run anywhere. TEST_SHELL picks the shell
+# Every macOS command the script uses, and powershell for the Windows helper,
+# is replaced by a stub that records its calls in $STUB/calls, so the tests
+# run anywhere. TEST_SHELL picks the shell
 # that runs the script itself (default: sh). It may hold options, such as
 # "bash --posix", so it is expanded unquoted on purpose.
 # shellcheck disable=SC2086
@@ -27,6 +28,10 @@ TERM_APP=com.apple.Terminal
 # $STUB/anki_starting  slow start: polls left before Anki counts as running
 # $STUB/not_running    bundle ids of other apps that are not running
 # STUB_ANKI_ID         Anki's bundle id (default net.ankiweb.anki)
+#
+# On Windows (STUB_UNAME=MINGW64_NT-10.0) $STUB/front holds what win.ps1
+# front prints: "claude <window>", "anki <window>" or "other <program>".
+# $STUB/win_anki       what win.ps1 find-anki prints
 
 mkdir -p "$WORK/bin"
 
@@ -117,6 +122,49 @@ cat >"$WORK/bin/mdfind" <<'EOF'
 exit 0
 EOF
 
+# powershell -NoProfile ... -File <helper> <command> [args]: the Windows helper.
+cat >"$WORK/bin/powershell" <<'EOF'
+#!/bin/sh
+while [ $# -gt 0 ] && [ "$1" != -File ]; do shift; done
+shift 2
+command=$1
+shift
+echo "win $command${1:+ $*}" >>"$STUB/calls"
+if [ "$command" = find-anki ]; then
+    if [ -f "$STUB/win_anki" ]; then cat "$STUB/win_anki"; fi
+elif [ "$command" = front ]; then
+    cat "$STUB/front"
+elif [ "$command" = anki-window ]; then
+    if [ -f "$STUB/anki_starting" ]; then
+        left=$(cat "$STUB/anki_starting")
+        if [ "$left" -le 0 ]; then
+            rm -f "$STUB/anki_starting"
+            : >"$STUB/anki_running"
+        else
+            echo $((left - 1)) >"$STUB/anki_starting"
+        fi
+    fi
+    # Real PowerShell output ends lines with CRLF.
+    if [ -f "$STUB/anki_running" ]; then printf '777 %s\r\n' "$(cat "$STUB/anki_pid")"; fi
+elif [ "$command" = idle-ms ]; then
+    printf '%s\r\n' "${STUB_IDLE_MS:-5000}"
+elif [ "$command" = wait-idle ]; then
+    [ "${STUB_IDLE_MS:-5000}" -ge "$1" ] || exit 1
+elif [ "$command" = launch ]; then
+    if [ "${STUB_OPEN_FAIL:-}" = 1 ]; then exit 1; fi
+    if [ "${STUB_SLOW_START:-}" = 1 ]; then echo 3 >"$STUB/anki_starting"; else : >"$STUB/anki_running"; fi
+elif [ "$command" = focus-anki ]; then
+    [ -f "$STUB/anki_running" ] || exit 1
+    echo "anki 777" >"$STUB/front"
+elif [ "$command" = focus ]; then
+    echo "claude $1" >"$STUB/front"
+elif [ "$command" = quit ]; then
+    if [ "${STUB_QUIT_FAIL:-}" = 1 ]; then exit 1; fi
+    rm -f "$STUB/anki_running"
+fi
+exit 0
+EOF
+
 chmod +x "$WORK/bin/"*
 
 PATH="$WORK/bin:$PATH"
@@ -126,7 +174,8 @@ export PATH STUB
 
 reset() {
     rm -rf "$STUB" "$DATA" "$WORK/apps"
-    mkdir -p "$STUB" "$DATA" "$WORK/apps/Anki.app/Contents"
+    mkdir -p "$STUB" "$DATA" "$WORK/apps/Anki.app/Contents" "$WORK/apps/Anki"
+    : >"$WORK/apps/Anki/anki.exe"
     : >"$STUB/calls"
     echo "$TERM_APP" >"$STUB/front"
     echo 4242 >"$STUB/anki_pid"
@@ -163,6 +212,16 @@ skill() {
 
 token_of() {
     sed -n 1p "$DATA/sessions/$1" 2>/dev/null
+}
+
+# reset_windows: reset for Windows under Git Bash, Claude Code in window 1001.
+reset_windows() {
+    reset
+    STUB_UNAME=MINGW64_NT-10.0-26100
+    export STUB_UNAME
+    # Windows has no __CFBundleIdentifier.
+    unset __CFBundleIdentifier
+    echo "claude 1001" >"$STUB/front"
 }
 
 # open_later <session_id>: run the background step by hand (ANKI_BREAK_SYNC=skip).
@@ -490,7 +549,7 @@ no_file "$DATA/launched"
 no_file "$DATA/starting"
 log_has "could not open anki"
 
-CURRENT="not macOS: does nothing"
+CURRENT="Linux and WSL: does nothing"
 reset
 STUB_UNAME=Linux
 export STUB_UNAME
@@ -753,6 +812,154 @@ export STUB_UNAME
 $TEST_SHELL "$SCRIPT" doctor >"$WORK/stdout" 2>&1
 check
 grep -q "not supported" "$WORK/stdout" || fail "doctor on Linux"
+
+# ---------------------------------------------------------------- Windows
+
+CURRENT="Windows: the start hook itself starts no PowerShell"
+reset_windows
+ANKI_BREAK_SYNC=skip hook start s1
+quiet
+no_calls
+has_file "$DATA/sessions/s1"
+
+CURRENT="Windows: launches Anki in the background, then brings it forward"
+reset_windows
+hook start s1
+quiet
+called "sleep 10"
+called "win wait-idle 1500 60"
+called "win launch $WORK/apps/Anki/anki.exe"
+called "win focus-anki"
+not_called "open -g -b $ANKI"
+content "$DATA/launched" 4242
+check
+[ "$(sed -n 2p "$DATA/sessions/s1")" = 1001 ] || fail "host window not saved"
+no_file "$DATA/starting"
+no_file "$DATA/lock"
+log_has "opened anki for s1"
+
+CURRENT="Windows: stop brings the Claude window back and closes the Anki it opened"
+hook stop s1
+quiet
+called "win focus 1001"
+called "win quit 4242"
+no_file "$DATA/sessions/s1"
+log_has "back to window 1001"
+log_has "quit anki"
+hook stop s1
+call_count "win quit 4242" 1
+
+CURRENT="Windows: by default Claude comes back and Anki keeps running"
+reset_windows
+unset CLAUDE_PLUGIN_OPTION_WHEN_DONE
+hook start s1
+hook stop s1
+called "win focus 1001"
+not_called "win quit 4242"
+no_file "$DATA/launched"
+
+CURRENT="Windows: no interruption when no Claude window is in front"
+reset_windows
+ANKI_BREAK_SYNC=skip hook start s1
+echo "other chrome" >"$STUB/front"
+open_later s1
+not_called "win launch $WORK/apps/Anki/anki.exe"
+log_has "user is in chrome, not interrupting"
+
+CURRENT="Windows: a malformed window handle is not trusted"
+reset_windows
+ANKI_BREAK_SYNC=skip hook start s1
+echo "claude 12ab" >"$STUB/front"
+open_later s1
+not_called "win launch $WORK/apps/Anki/anki.exe"
+log_has "user is in another app"
+
+CURRENT="Windows: no opening while the user is typing"
+reset_windows
+STUB_IDLE_MS=100
+export STUB_IDLE_MS
+hook start s1
+not_called "win launch $WORK/apps/Anki/anki.exe"
+log_has "user kept typing"
+
+CURRENT="Windows: Anki the user opened is brought forward, never closed"
+reset_windows
+: >"$STUB/anki_running"
+hook start s1
+not_called "win launch $WORK/apps/Anki/anki.exe"
+called "win focus-anki"
+no_file "$DATA/launched"
+hook stop s1
+not_called "win quit 4242"
+called "win focus 1001"
+
+CURRENT="Windows: focus stays put when the user moved on after Anki opened"
+reset_windows
+hook start s1
+echo "other chrome" >"$STUB/front"
+hook stop s1
+called "win quit 4242"
+not_called "win focus 1001"
+
+CURRENT="Windows: a refused close is tried again next turn"
+reset_windows
+STUB_QUIT_FAIL=1
+export STUB_QUIT_FAIL
+hook start s1
+hook stop s1
+called "win quit 4242"
+has_file "$DATA/launched"
+log_has "quit refused (anki did not close its window)"
+
+CURRENT="Windows: Claude finishes while Anki is still launching"
+reset_windows
+STUB_SLOW_START=1
+STUB_END_TURN_DURING_WAIT=1
+STUB_SID=s1
+export STUB_SLOW_START STUB_END_TURN_DURING_WAIT STUB_SID
+hook start s1
+called "win launch $WORK/apps/Anki/anki.exe"
+not_called "win focus-anki"
+not_called "win focus 1001"
+called "win quit 4242"
+no_file "$DATA/starting"
+log_has "claude finished while anki was starting"
+
+CURRENT="Windows: Anki outside the usual folders is found through the helper"
+reset_windows
+rm -rf "$WORK/apps/Anki"
+hook start s1
+called "win find-anki"
+no_file "$DATA/sessions/s1"
+not_called "win launch $WORK/apps/Anki/anki.exe"
+reset_windows
+rm -rf "$WORK/apps/Anki"
+echo "C:/Tools/Anki/anki.exe" >"$STUB/win_anki"
+hook start s1
+called "win launch C:/Tools/Anki/anki.exe"
+
+CURRENT="Windows: pause works the same"
+reset_windows
+skill pause "$DATA" s1
+hook start s1
+no_calls
+no_file "$DATA/sessions/s1"
+
+CURRENT="Windows: doctor reports and changes nothing"
+reset_windows
+hook start s1
+hook stop s1
+: >"$STUB/calls"
+$TEST_SHELL "$SCRIPT" doctor "$DATA" s1 >"$WORK/stdout" 2>&1
+for line in "system: Windows (experimental, MINGW64_NT-10.0-26100)" \
+    "anki installed: $WORK/apps/Anki/anki.exe (anki)" "host app: any window that runs Claude Code" \
+    "front app: claude-window 1001" "idle ms: 5000" "this chat: active" "needs no permission on Windows"; do
+    check
+    grep -qF "$line" "$WORK/stdout" || fail "doctor lacks: $line"
+done
+not_called "win launch $WORK/apps/Anki/anki.exe"
+not_called "win focus-anki"
+not_called "win quit 4242"
 
 CURRENT="unknown action fails with usage on stderr"
 reset
