@@ -1,6 +1,6 @@
 # Anki-Break
 
-Turn waiting for Claude into flashcard time. Anki-Break is a Claude Code plugin for macOS: when Claude has been working for 10 seconds, Anki opens. When Claude is done or needs you, you are switched back to your terminal, and Anki waits in the background for the next turn.
+Turn waiting for Claude into flashcard time. Anki-Break is a Claude Code plugin for macOS, with experimental Windows support: when Claude has been working for 10 seconds, Anki opens. When Claude is done or needs you, you are switched back to your terminal, and Anki waits in the background for the next turn.
 
 Anki-Break is not affiliated with or endorsed by Anki or Ankitects.
 
@@ -20,9 +20,11 @@ Agents make you wait: twenty seconds here, three minutes there. That is the perf
 
 ## Requirements
 
-- macOS, with Claude Code running on the same Mac: in a terminal, an IDE, or the Code tab of the Claude desktop app. It does nothing in cloud sessions or on other systems, and it cannot work on iOS.
-- Anki desktop from [apps.ankiweb.net](https://apps.ankiweb.net), in Applications or anywhere Spotlight can find it. Current releases (26.x) and releases up to 25.06 are supported. The 25.07 to 25.09 launcher builds should work but are untested.
+- macOS or Windows, with Claude Code running on the same computer as Anki: in a terminal, an IDE, or the Code tab of the Claude desktop app. It does nothing in cloud sessions, on Linux or in WSL, and it cannot work on iOS.
+- On Windows: [Git for Windows](https://git-scm.com/downloads/win). Claude Code runs plugin hooks in Git Bash, and without it every prompt shows a hook error. Windows support is experimental: it passes the automated tests but has not been tried on a real Windows desktop yet. Please report how it works for you in [issue #4](https://github.com/JasperMeijerink/anki-break/issues/4).
+- Anki desktop from [apps.ankiweb.net](https://apps.ankiweb.net). On macOS in Applications or anywhere Spotlight can find it. On Windows in its default install folder, or anywhere its installer registered it. On macOS, current releases (26.x) and releases up to 25.06 are supported. The 25.07 to 25.09 launcher builds should work but are untested.
 - No Anki add-ons. AnkiConnect is not needed.
+- Only Claude Code sessions. Regular chats in the Claude app or on claude.ai run on Anthropic's servers and give a plugin no signal on your computer, so Anki-Break cannot follow them.
 
 ## Install
 
@@ -60,7 +62,7 @@ Then restart Claude Code.
 
 ### Quitting Anki needs one macOS permission
 
-By default Anki-Break only switches windows, which needs no permission. If you set `when_done` to `quit`, then the first time Anki-Break quits Anki, macOS asks whether your terminal app (Terminal, iTerm, VS Code, ...) may control Anki. Click **OK**. If you click **Don't Allow**, Anki stays open in the background after each turn. You can allow it later in **System Settings > Privacy & Security > Automation**.
+By default Anki-Break only switches windows, which needs no permission. On Windows, quitting needs no permission either. On macOS, if you set `when_done` to `quit`, then the first time Anki-Break quits Anki, macOS asks whether your terminal app (Terminal, iTerm, VS Code, ...) may control Anki. Click **OK**. If you click **Don't Allow**, Anki stays open in the background after each turn. You can allow it later in **System Settings > Privacy & Security > Automation**.
 
 ## Settings
 
@@ -96,6 +98,7 @@ Only you can run these. Claude cannot pause or resume Anki-Break on its own.
 ## What it runs and stores
 
 - It runs a POSIX shell script on Claude Code's hook events, plus the macOS commands `open`, `lsappinfo`, `ioreg`, `mdfind`, `defaults` and, only when `when_done` is `quit`, `osascript`.
+- On Windows the same script runs in Git Bash and calls a PowerShell helper, `scripts/win.ps1`, to find Anki, see which window is in front and how long ago you last typed, start Anki, switch windows and close Anki.
 - It stores a few small state files and a short log in the plugin's data folder. Session files are deleted after 24 hours, and the log keeps its last 200 to 400 lines. Claude Code deletes the folder when you uninstall the plugin.
 - It makes no network connections and never reads your Anki collection. See [PRIVACY.md](PRIVACY.md).
 
@@ -111,10 +114,16 @@ Run `/anki-break:doctor` first. Common causes:
 
 **Anki opened while I was typing.** It should wait for a pause of 1.5 seconds. Please open an issue with the doctor output.
 
+**Windows: a hook error on every prompt.** Git for Windows is missing, or Claude Code does not find Git Bash. Install Git for Windows, or set `CLAUDE_CODE_GIT_BASH_PATH` to your `bash.exe`, then restart Claude Code.
+
+**Windows: Anki opens but stays behind, or the terminal does not come back.** Windows sometimes refuses to change the window in front. Please add the doctor output to [issue #4](https://github.com/JasperMeijerink/anki-break/issues/4).
+
 ## Known limits
 
 - After you answer a permission prompt in the middle of a turn, Anki opens again only after your next prompt.
-- macOS only. Windows and Linux are not supported.
+- Windows support is experimental. Linux and WSL are not supported.
+- On Windows, a scheduled Claude Code run can open Anki over a terminal while another Claude Code session runs in that terminal.
+- Regular Claude chats outside Claude Code are not supported.
 
 ## Uninstall
 
